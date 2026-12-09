@@ -89,8 +89,6 @@ if(CMAKE_COMPILER_IS_GNUCC OR CMAKE_C_COMPILER_ID MATCHES "Clang")
     add_compile_options(-Wall -Wextra -Werror)
     # error: ISO C++ prohibits anonymous structs
     # add_compile_options(-Wpedantic)
-    # ignore "parentheses" warning for custom "picojson" fork
-    add_compile_options(-Wno-parentheses)
     add_compile_options(-Werror=vla)
 endif()
 
