@@ -86,7 +86,14 @@ if(BUILD_ASAN)
 endif()
 
 if(CMAKE_COMPILER_IS_GNUCC OR CMAKE_C_COMPILER_ID MATCHES "Clang")
-    add_compile_options(-Wall -Wextra -Werror)
+    add_compile_options(-Wall -Wextra)
+    # turn off with -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF or 'cmake --compile-no-warning-as-error'
+    if(NOT DEFINED CMAKE_COMPILE_WARNING_AS_ERROR)
+        set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+    endif()
+    if(CMAKE_VERSION VERSION_LESS 3.24 AND CMAKE_COMPILE_WARNING_AS_ERROR)
+        add_compile_options(-Werror)
+    endif()
     # error: ISO C++ prohibits anonymous structs
     # add_compile_options(-Wpedantic)
     add_compile_options(-Werror=vla)
