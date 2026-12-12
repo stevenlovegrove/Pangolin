@@ -13,7 +13,7 @@ SET( Pangolin_LIBRARY      "${Pangolin_LIBRARIES}" )
 include(CMakeFindDependencyMacro)
 find_dependency(Eigen3)
 
-if (UNIX)
+if ("@Threads_FOUND@")
   find_dependency(Threads)
 endif()
 
