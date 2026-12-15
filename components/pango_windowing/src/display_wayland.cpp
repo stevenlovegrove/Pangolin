@@ -16,6 +16,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <cstdlib>
+#include <algorithm>
+#include <cmath>
 
 #include <xdg-shell-client-protocol.h>
 
@@ -44,13 +46,98 @@ static const std::map<enum xdg_toplevel_resize_edge, std::string> resize_cursor 
     {XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT, "bottom_right_corner"},
 };
 
+struct ShmBuffer {
+    struct wl_buffer *buffer = nullptr;
+    uint32_t *data = nullptr;
+    size_t size = 0;
+    int width = 0;
+    int height = 0;
+
+    void create(wl_shm *shm, const int w, const int h) {
+        destroy();
+        if(w<=0 || h<=0) return;
+        const size_t new_size = size_t(w) * size_t(h) * sizeof(uint32_t);
+        const int fd = memfd_create("pangolin-decoration", MFD_CLOEXEC);
+        if(fd<0) return;
+        if(ftruncate(fd, off_t(new_size))<0) {
+            close(fd);
+            return;
+        }
+        void *map = mmap(nullptr, new_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if(map==MAP_FAILED) {
+            close(fd);
+            return;
+        }
+        struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, int32_t(new_size));
+        buffer = wl_shm_pool_create_buffer(pool, 0, w, h, w*int32_t(sizeof(uint32_t)), WL_SHM_FORMAT_XRGB8888);
+        wl_shm_pool_destroy(pool);
+        close(fd);
+        data = static_cast<uint32_t*>(map);
+        size = new_size;
+        width = w;
+        height = h;
+    }
+
+    void destroy() {
+        if(buffer)  wl_buffer_destroy(buffer);
+        if(data)    munmap(data, size);
+        buffer = nullptr;
+        data = nullptr;
+        size = 0;
+        width = height = 0;
+    }
+
+    static uint32_t pixel(const pangolin::Colour &colour) {
+        const auto channel = [](const float c) { return uint32_t(std::lround(std::clamp(c, 0.f, 1.f) * 255)); };
+        return 0xFF000000u | channel(colour.r) << 16 | channel(colour.g) << 8 | channel(colour.b);
+    }
+
+    void fill(const pangolin::Colour &colour) {
+        if(data) std::fill(data, data + width*height, pixel(colour));
+    }
+
+    // Draw a line between two points in normalised device coordinates,
+    // following the OpenGL rasterisation of aliased wide lines: an x-major
+    // line covers a vertical span of 'line_width' pixels in each column
+    // between its end points, a y-major line a horizontal span in each row.
+    void line(const float x0, const float y0, const float x1, const float y1, const float line_width, const pangolin::Colour &colour) {
+        if(!data) return;
+        const uint32_t p = pixel(colour);
+        // window coordinates with origin at the top left corner
+        float ax = (x0+1)/2*width, ay = (1-y0)/2*height;
+        float bx = (x1+1)/2*width, by = (1-y1)/2*height;
+        const bool x_major = std::abs(bx-ax) >= std::abs(by-ay);
+        // major axis: u, minor axis: v
+        const int nu = x_major ? width : height;
+        const int nv = x_major ? height : width;
+        if(!x_major) {
+            std::swap(ax, ay);
+            std::swap(bx, by);
+        }
+        if(ax > bx) {
+            std::swap(ax, bx);
+            std::swap(ay, by);
+        }
+        if(ax == bx) return;
+        const float slope = (by-ay) / (bx-ax);
+        const float hw = line_width / 2;
+        for(int u = std::max(0, int(std::floor(ax))); u < std::min(nu, int(std::ceil(bx))+1); ++u) {
+            const float pu = u + 0.5f;
+            if(pu < ax || pu >= bx) continue;
+            const float vc = ay + (pu-ax) * slope;
+            for(int v = std::max(0, int(std::floor(vc-hw))); v < std::min(nv, int(std::ceil(vc+hw))+1); ++v) {
+                const float pv = v + 0.5f;
+                if(pv < vc-hw || pv >= vc+hw) continue;
+                data[x_major ? v*width + u : u*width + v] = p;
+            }
+        }
+    }
+};
+
 struct ButtonSurface {
     struct wl_surface *surface;
     struct wl_subsurface *subsurface;
-    struct wl_egl_window *egl_window;
-    EGLSurface egl_surface;
-    EGLContext egl_context;
-    EGLDisplay egl_display;
+    ShmBuffer buffer;
     const int32_t x, y;
     const uint width, height;
     pangolin::Colour colour;
@@ -61,11 +148,10 @@ struct ButtonSurface {
     } function;
 
     ButtonSurface(wl_compositor* compositor, wl_subcompositor* subcompositor,
-                  wl_surface* source, EGLDisplay egl_display, EGLConfig config,
+                  wl_surface* source, wl_shm* shm,
                   int32_t x, int32_t y, uint width, uint height,
                   type fnct, pangolin::Colour colour
                   ) :
-        egl_display(egl_display),
         x(x), y(y),
         width(width), height(height),
         colour(colour),
@@ -73,15 +159,12 @@ struct ButtonSurface {
     {
         surface = wl_compositor_create_surface(compositor);
         subsurface = wl_subcompositor_get_subsurface(subcompositor, surface, source);
-        egl_context = eglCreateContext (egl_display, config, EGL_NO_CONTEXT, nullptr);
-        egl_window = wl_egl_window_create(surface, width, height);
-        egl_surface = eglCreateWindowSurface(egl_display, config, (EGLNativeWindowType)egl_window, nullptr);
+        buffer.create(shm, int(width), int(height));
+        draw();
     }
 
     ~ButtonSurface() {
-        if(egl_surface) eglDestroySurface(egl_display, egl_surface);
-        if(egl_window)  wl_egl_window_destroy(egl_window);
-        if(egl_context) eglDestroyContext(egl_display, egl_context);
+        buffer.destroy();
 
         if(subsurface)  wl_subsurface_destroy(subsurface);
         if(surface)     wl_surface_destroy(surface);
@@ -91,51 +174,32 @@ struct ButtonSurface {
         wl_subsurface_set_position(subsurface, main_w-x-width, y);
     }
 
-    void draw() const {
-        eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
-        glClearColor(colour.r, colour.g, colour.b, colour.a);
-        glClear(GL_COLOR_BUFFER_BIT);
+    void draw() {
+        buffer.fill(colour);
         switch (function) {
         case CLOSE:
-            glLineWidth(3);
-            glColor3f(1, 1, 1);
-            glBegin(GL_LINES);
-            glVertex2f(-1, -1);
-            glVertex2f(1, 1);
-            glVertex2f(1, -1);
-            glVertex2f(-1, 1);
-            glEnd();
+            buffer.line(-1, -1, 1, 1, 3, pangolin::Colour::White());
+            buffer.line(1, -1, -1, 1, 3, pangolin::Colour::White());
             break;
         case MAXIMISE:
-            glLineWidth(2);
-            glColor3f(0, 0, 0);
-            glBegin(GL_LINE_LOOP);
-            glVertex2f(-0.7f, -0.7f);
-            glVertex2f(0.7f, -0.7f);
-            glVertex2f(0.7f, 0.7f);
-            glVertex2f(-0.7f, 0.7f);
-            glEnd();
-            glLineWidth(3);
-            glBegin(GL_LINES);
-            glVertex2f(+0.7f, +0.7f);
-            glVertex2f(-0.7f, +0.7f);
-            glEnd();
+            buffer.line(-0.7f, -0.7f, 0.7f, -0.7f, 2, pangolin::Colour::Black());
+            buffer.line(0.7f, -0.7f, 0.7f, 0.7f, 2, pangolin::Colour::Black());
+            buffer.line(0.7f, 0.7f, -0.7f, 0.7f, 2, pangolin::Colour::Black());
+            buffer.line(-0.7f, 0.7f, -0.7f, -0.7f, 2, pangolin::Colour::Black());
+            buffer.line(0.7f, 0.7f, -0.7f, 0.7f, 3, pangolin::Colour::Black());
             break;
         }
-        // finish drawing before swapping
-        glFinish();
-        eglSwapInterval(egl_display, 0);
-        eglSwapBuffers(egl_display, egl_surface);
+        wl_surface_attach(surface, buffer.buffer, 0, 0);
+        wl_surface_damage(surface, 0, 0, buffer.width, buffer.height);
+        wl_surface_commit(surface);
     }
 };
 
 struct DecorationSurface {
     struct wl_surface *surface;
     struct wl_subsurface *subsurface;
-    struct wl_egl_window *egl_window;
-    EGLSurface egl_surface;
-    EGLContext egl_context;
-    EGLDisplay egl_display;
+    wl_shm *shm;
+    ShmBuffer buffer;
     pangolin::Colour colour;
     uint border_size;
     uint title_bar_size;
@@ -143,11 +207,11 @@ struct DecorationSurface {
     enum xdg_toplevel_resize_edge function;
 
     DecorationSurface(wl_compositor* compositor, wl_subcompositor* subcompositor,
-                      wl_surface* source, EGLDisplay egl_display, EGLConfig config,
+                      wl_surface* source, wl_shm* shm,
                       const uint _border_size, const uint _title_bar_size,
                       enum xdg_toplevel_resize_edge type, pangolin::Colour _colour
                       ) :
-        egl_display(egl_display),
+        shm(shm),
         colour(_colour),
         border_size(_border_size),
         title_bar_size(_title_bar_size),
@@ -155,15 +219,10 @@ struct DecorationSurface {
     {
         surface = wl_compositor_create_surface(compositor);
         subsurface = wl_subcompositor_get_subsurface(subcompositor, surface, source);
-        egl_context = eglCreateContext(egl_display, config, EGL_NO_CONTEXT, nullptr);
-        egl_window = wl_egl_window_create(surface, 50, 50);
-        egl_surface = eglCreateWindowSurface(egl_display, config, (EGLNativeWindowType)egl_window, nullptr);
     }
 
     ~DecorationSurface() {
-        if(egl_surface) eglDestroySurface(egl_display, egl_surface);
-        if(egl_window)  wl_egl_window_destroy(egl_window);
-        if(egl_context) eglDestroyContext(egl_display, egl_context);
+        buffer.destroy();
 
         if(subsurface)  wl_subsurface_destroy(subsurface);
         if(surface)     wl_surface_destroy(surface);
@@ -211,19 +270,17 @@ struct DecorationSurface {
         }
     }
 
-    void resize(const int main_w, const int main_h) const {
+    void resize(const int main_w, const int main_h) {
         int x=0, y=0, w=0, h=0;
         calc_dim(main_w, main_h, x, y, w, h);
         wl_subsurface_set_position(subsurface, x, y);
-        wl_egl_window_resize(egl_window, w, h, 0, 0);
-    }
-
-    void draw() const {
-        eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
-        glClearColor(colour.r, colour.g, colour.b, colour.a);
-        glClear(GL_COLOR_BUFFER_BIT);
-        eglSwapInterval(egl_display, 0);
-        eglSwapBuffers(egl_display, egl_surface);
+        if(w!=buffer.width || h!=buffer.height) {
+            buffer.create(shm, w, h);
+            buffer.fill(colour);
+        }
+        wl_surface_attach(surface, buffer.buffer, 0, 0);
+        wl_surface_damage(surface, 0, 0, buffer.width, buffer.height);
+        wl_surface_commit(surface);
     }
 };
 
@@ -234,17 +291,15 @@ struct Decoration {
                wl_compositor* compositor,
                wl_subcompositor* subcompositor,
                wl_surface* surface,
-               EGLDisplay egl_display,
-               EGLConfig config
+               wl_shm* shm
                ) :
         border_size(border_size),
         title_size(title_size),
         colour(colour),
-        egl_display(egl_display),
         compositor(compositor),
         subcompositor(subcompositor),
         surface(surface),
-        config(config)
+        shm(shm)
     { }
 
     void create() {
@@ -255,29 +310,29 @@ struct Decoration {
         decorations.reserve(9);
 
         // title bar, 2D movement
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_NONE, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_NONE, colour);
 
         // sides, 1D resizing
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_LEFT, colour);
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, colour);
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_TOP, colour);
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_LEFT, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_RIGHT, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_TOP, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM, colour);
 
         // corners, 2D resizing
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT, colour);
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT, colour);
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT, colour);
-        decorations.emplace_back(compositor, subcompositor, surface, egl_display, config, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT, colour);
+        decorations.emplace_back(compositor, subcompositor, surface, shm, border_size, title_size, XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT, colour);
 
         // buttons
         buttons.reserve(2);
-        buttons.emplace_back(compositor, subcompositor, decorations[0].surface, egl_display, config, 5, 1, button_width, button_height,  ButtonSurface::type::CLOSE, pangolin::Colour(0, 110/255.0, 182/255.0));
-        buttons.emplace_back(compositor, subcompositor, decorations[0].surface, egl_display, config, 10+button_width, 1, button_width, button_height,  ButtonSurface::type::MAXIMISE, pangolin::Colour(1.0, 204/255.0f, 0));
+        buttons.emplace_back(compositor, subcompositor, decorations[0].surface, shm, 5, 1, button_width, button_height,  ButtonSurface::type::CLOSE, pangolin::Colour(0, 110/255.0, 182/255.0));
+        buttons.emplace_back(compositor, subcompositor, decorations[0].surface, shm, 10+button_width, 1, button_width, button_height,  ButtonSurface::type::MAXIMISE, pangolin::Colour(1.0, 204/255.0f, 0));
     }
 
     void destroy() {
-        decorations.clear();
         buttons.clear();
+        decorations.clear();
     }
 
     bool visible() {
@@ -285,13 +340,8 @@ struct Decoration {
     }
 
     void resize(const int32_t width, const int32_t height) {
-        for(const DecorationSurface &d : decorations) { d.resize(width, height); }
         for(const ButtonSurface &b : buttons) { b.reposition(width); }
-    }
-
-    void draw() {
-        for(const DecorationSurface &d : decorations) { d.draw(); }
-        for(const ButtonSurface &b : buttons) { b.draw(); }
+        for(DecorationSurface &d : decorations) { d.resize(width, height); }
     }
 
     void setTypeFromSurface(const wl_surface *surface) {
@@ -333,11 +383,10 @@ struct Decoration {
     const uint border_size;
     const uint title_size;
     const pangolin::Colour colour;
-    EGLDisplay egl_display;
     wl_compositor* compositor;
     wl_subcompositor* subcompositor;
     wl_surface* surface;
-    EGLConfig config;
+    wl_shm* shm;
 
     static const uint button_width;
     static const uint button_height;
@@ -968,7 +1017,7 @@ WaylandWindow::WaylandWindow(const int w, const int h,
 
     // construct window decoration
     const pangolin::Colour grey(0.5f, 0.5f, 0.5f);
-    decoration = std::unique_ptr<Decoration>(new Decoration(5, 20, grey, display->wcompositor, display->wsubcompositor, wsurface, display->egl_display, display->egl_configs[0]));
+    decoration = std::unique_ptr<Decoration>(new Decoration(5, 20, grey, display->wcompositor, display->wsubcompositor, wsurface, display->shm));
     decoration->create();
     decoration->resize(width, height);
 
@@ -1008,6 +1057,7 @@ void WaylandWindow::ShowFullscreen(const TrueFalseToggle on_off) {
     switch (on_off) {
     case TrueFalseToggle::False:
         decoration->create();
+        decoration->resize(width, height);
         xdg_toplevel_unset_fullscreen(xshell_toplevel);
         break;
     case TrueFalseToggle::True:
@@ -1031,9 +1081,6 @@ void WaylandWindow::ProcessEvents() {
 }
 
 void WaylandWindow::SwapBuffers() {
-    // draw all decoration elements
-    decoration->draw();
-
     MakeCurrent();
 
     eglSwapBuffers(display->egl_display, egl_surface);
