@@ -46,6 +46,11 @@ if(BUILD_PANGOLIN_PYTHON AND Python3_FOUND AND pybind11_FOUND)
         ${CMAKE_CURRENT_LIST_DIR}/src/pypangolin/window.cpp
     )
 
+    if(CMAKE_COMPILER_IS_GNUCC)
+        # false positive in Eigen via pybind11, not suppressed by system includes
+        set_source_files_properties(${SRC_BINDINGS} PROPERTIES COMPILE_OPTIONS -Wno-maybe-uninitialized)
+    endif()
+
     target_sources(
         ${COMPONENT} PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/src/pyinterpreter.cpp
