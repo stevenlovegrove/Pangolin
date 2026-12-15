@@ -23,6 +23,7 @@
   <exec_depend>wayland</exec_depend>
   <depend>librealsense2</depend>
 
+  <build_depend>pybind11-dev</build_depend>
   <build_depend>python3-wheel</build_depend>
   <build_depend>python3-setuptools</build_depend>
 
