@@ -122,6 +122,8 @@ struct ButtonSurface {
             glEnd();
             break;
         }
+        // finish drawing before swapping
+        glFinish();
         eglSwapInterval(egl_display, 0);
         eglSwapBuffers(egl_display, egl_surface);
     }
