@@ -44,18 +44,34 @@ jobs:
       if: ${{ matrix.package_manager == 'vcpkg' }}
       uses: ilammy/msvc-dev-cmd@v1
 
-    - name: "(vcpkg only) Restore any cached ports"
+    - name: "(vcpkg only) Bootstrap vcpkg"
       uses: lukka/run-vcpkg@v11
       if: ${{ matrix.package_manager == 'vcpkg' }}
       with:
         vcpkgDirectory: '${{github.workspace}}/scripts/vcpkg'
 
-    - name: "(vcpkg only) Setup CMake Toolchain file"
+    - name: "(vcpkg only) Setup CMake Toolchain file and binary cache"
       if: ${{ matrix.package_manager == 'vcpkg' }}
       run: |
         export TOOLCHAIN_FILE="${{github.workspace}}/scripts/vcpkg/scripts/buildsystems/vcpkg.cmake"
         echo "${{github.workspace}}/scripts/vcpkg" >> $GITHUB_PATH
         echo "TOOLCHAIN_FILE=$TOOLCHAIN_FILE" >> $GITHUB_ENV
+        # store and look up built packages in a local directory that is
+        # persisted between workflow runs via the GitHub Actions cache
+        mkdir -p "$(cygpath -u '${{ runner.temp }}/vcpkg_cache')"
+        echo "VCPKG_BINARY_SOURCES=clear;files,${{ runner.temp }}/vcpkg_cache,readwrite" >> $GITHUB_ENV
+
+    # Restore the most recent package archives. vcpkg identifies every package
+    # by an ABI hash over its port version, dependencies, triplet and compiler,
+    # and only rebuilds those packages whose ABI hash is not in the cache.
+    - name: "(vcpkg only) Restore cached packages"
+      id: vcpkg_cache
+      if: ${{ matrix.package_manager == 'vcpkg' }}
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/vcpkg_cache
+        key: vcpkg-${{ matrix.os }}-x64-windows-
+        restore-keys: vcpkg-${{ matrix.os }}-x64-windows-
 
     - name: "(brew only) Remove Python symlinks"
       if: ${{ matrix.package_manager == 'brew' }}
@@ -73,6 +89,32 @@ jobs:
         echo "vcpkg location: $(which vcpkg)"
         echo "CMake toolchain file: $TOOLCHAIN_FILE"
         $GITHUB_WORKSPACE/scripts/install_prerequisites.sh -v -u -m ${{matrix.package_manager}} all
+
+    # Remove archives of packages that are not installed any more (e.g. old
+    # versions) and identify the cache by the set of installed ABI hashes, such
+    # that a new cache entry is only stored when any package has been rebuilt.
+    - name: "(vcpkg only) Prune package cache"
+      id: vcpkg_prune
+      if: ${{ matrix.package_manager == 'vcpkg' }}
+      run: |
+        cache_dir="$(cygpath -u '${{ runner.temp }}/vcpkg_cache')"
+        shopt -s nullglob
+        abis=$(sed -n 's/^Abi: //p' "$GITHUB_WORKSPACE"/scripts/vcpkg/installed/vcpkg/{status,updates/*} | sort -u)
+        find "$cache_dir" -name '*.zip' | while read -r archive; do
+          if ! grep -qxF "$(basename "$archive" .zip)" <<< "$abis"; then
+            echo "removing outdated archive: $archive"
+            rm "$archive"
+          fi
+        done
+        du -sh "$cache_dir"
+        echo "key=vcpkg-${{ matrix.os }}-x64-windows-$(sha256sum <<< "$abis" | cut -c1-16)" >> $GITHUB_OUTPUT
+
+    - name: "(vcpkg only) Save package cache"
+      if: ${{ matrix.package_manager == 'vcpkg' && steps.vcpkg_cache.outputs.cache-matched-key != steps.vcpkg_prune.outputs.key }}
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/vcpkg_cache
+        key: ${{ steps.vcpkg_prune.outputs.key }}
 
     - name: "(vcpkg only) remove python"
       if: ${{ matrix.package_manager == 'vcpkg' }}
