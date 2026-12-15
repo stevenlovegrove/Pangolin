@@ -64,6 +64,14 @@ std::recursive_mutex contexts_mutex;
 // Context active for current thread
 __thread PangolinGl* context = 0;
 
+// destroy contexts while the GL driver is still loaded
+static void DestroyAllContexts()
+{
+    std::unique_lock<std::recursive_mutex> l(contexts_mutex);
+    context = nullptr;
+    contexts.clear();
+}
+
 void SetCurrentContext(PangolinGl* newcontext) {
     context = newcontext;
 }
@@ -155,6 +163,10 @@ WindowInterface& CreateWindowAndBind(std::string window_title, int w, int h, con
 #ifdef HAVE_GLEW
     glewInit();
 #endif
+
+    // register after GL initialisation to run before the driver's exit handlers
+    static std::once_flag exit_handler_registered;
+    std::call_once(exit_handler_registered, [](){ std::atexit(DestroyAllContexts); });
 
     // And finally process pending window events (such as resize) now that we've setup our callbacks.
     context->window->ProcessEvents();
