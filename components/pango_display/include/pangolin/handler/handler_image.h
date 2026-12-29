@@ -88,6 +88,7 @@ public:
 
     bool UseNN() const;
 
+    // Set to true for nearest-neighbour sampling or false for linear filtering (default).
     bool& UseNN();
 
     bool& FlipTextureX();
